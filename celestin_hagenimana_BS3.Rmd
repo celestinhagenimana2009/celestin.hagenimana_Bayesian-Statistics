@@ -1,0 +1,453 @@
+---
+title: "Final_Assignment_BS"
+author: "Celestin HAGENIMANA"
+date: "2026-01-24"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+
+
+
+
+```{r}
+rm(list = ls())
+
+```
+
+
+
+1) Loading the data 
+
+
+```{r}
+set.seed(2000)
+
+data <- read.csv("child_diarrhea_water.csv")
+View(data)
+
+data$region_id <- as.integer(factor(data$region))
+
+num_children <- nrow(data)
+num_regions  <- length(unique(data$region_id))
+
+cat("\nN =", num_children, "and  Regions =", num_regions, "\n")
+
+
+```
+
+
+
+
+
+2) Exploratory data analysis and summary table 
+
+
+```{r}
+
+library(ggplot2)
+
+
+observed_prev_overall <- mean(data$diarrhea)
+print(observed_prev_overall)
+
+prev_by_water <- aggregate(diarrhea ~ improved_water, data=data, FUN=mean)
+print(prev_by_water)
+
+count_by_water <- aggregate(diarrhea ~ improved_water, data=data, FUN=length)
+names(prev_by_water)[2] <- "prev"
+names(count_by_water)[2] <- "n"
+summary_by_water <- merge(count_by_water, prev_by_water, by="improved_water")
+
+
+
+prev_by_region <- aggregate(diarrhea ~ region_id, data=data, FUN=mean)
+count_by_region <- aggregate(diarrhea ~ region_id, data=data, FUN=length)
+names(prev_by_region)[2] <- "prev"
+names(count_by_region)[2] <- "n"
+summary_by_region <- merge(count_by_region, prev_by_region, by="region_id")
+summary_by_region <- summary_by_region[order(summary_by_region$prev), ]
+
+
+
+cat("\nOverall diarrhea prevalence =", round(observed_prev_overall, 4), "\n")
+cat("\nDiarrhea prevalence by improved water:\n"); print(summary_by_water)
+cat("\nRegion prevalence range:",
+    round(min(summary_by_region$prev),4), "to", round(max(summary_by_region$prev),4), "\n")
+
+
+
+observed_water_diff <-
+  summary_by_water$prev[summary_by_water$improved_water==1] -
+  summary_by_water$prev[summary_by_water$improved_water==0]
+
+
+```
+
+
+
+
+
+3) Plots from EDA
+
+
+```{r}
+
+plot_water_prev <- ggplot(summary_by_water, aes(x=factor(improved_water), y=prev)) +
+  geom_col() +
+  labs(x="Improved water (0=no, 1=yes)",
+       y="Diarrhea prevalence",
+       title="Observed diarrhea prevalence by water access") +
+  ylim(0, max(summary_by_water$prev)*1.3)
+print(plot_water_prev)
+
+
+
+plot_region_prev <- ggplot(summary_by_region, aes(x=reorder(factor(region_id), prev), y=prev)) +
+  geom_point() +
+  coord_flip() +
+  labs(x="Region (id)",
+       y="Diarrhea prevalence",
+       title="Observed diarrhea prevalence by region")
+print(plot_region_prev)
+
+
+```
+
+
+
+
+4) JAGS model
+
+
+```{r}
+
+library(rjags)
+
+model_string <- "
+model {
+  for (i in 1:N) {
+    y[i] ~ dbern(p[i])
+    logit(p[i]) <- beta0 + betaW * x[i] + u[region[i]]
+  }
+
+  beta0 ~ dnorm(-2.4, 1/(1.5*1.5))
+  betaW ~ dnorm( 0.0, 1/(0.7*0.7))
+
+  for (r in 1:R) {
+    u[r] ~ dnorm(0, tau_u)
+  }
+
+  sigma_u ~ dnorm(0, 1) T(0,)
+  tau_u <- 1 / (sigma_u * sigma_u)
+}
+"
+
+jags_data <- list(
+  N = num_children,
+  R = num_regions,
+  y = data$diarrhea,
+  x = data$improved_water,
+  region = data$region_id
+)
+
+
+
+
+```
+
+
+
+
+
+
+
+5) Prior predictive check 
+
+```{r}
+
+
+
+invlogit <- function(z) 1/(1+exp(-z))
+
+set.seed(2000)
+
+prior_pred_overall_prev <- numeric(200)
+prior_pred_water_diff   <- numeric(200)
+
+for (draw_id in 1:200) {
+  beta0_draw   <- rnorm(1, -2.4, 1.5)
+  betaW_draw   <- rnorm(1,  0.0, 0.7)
+  sigma_u_draw <- abs(rnorm(1, 0, 1))
+  region_effect_draw <- rnorm(num_regions, 0, sigma_u_draw)
+
+  linear_predictor <- beta0_draw +
+    betaW_draw * data$improved_water +
+    region_effect_draw[data$region_id]
+
+  prob_draw <- invlogit(linear_predictor)
+  y_rep <- rbinom(num_children, 1, prob_draw)
+
+  prior_pred_overall_prev[draw_id] <- mean(y_rep)
+  prior_pred_water_diff[draw_id] <-
+    mean(y_rep[data$improved_water==1]) - mean(y_rep[data$improved_water==0])
+}
+
+
+
+op <- par(mfrow=c(1,2), mar=c(4,4,3,1))
+
+hist(prior_pred_overall_prev, breaks=30,
+     main="Prior pred: overall prevalence",
+     xlab="Simulated prevalence")
+abline(v=observed_prev_overall, lty=2)
+
+hist(prior_pred_water_diff, breaks=30,
+     main="Prior pred: diff (water=1 - water=0)",
+     xlab="Simulated difference")
+abline(v=observed_water_diff, lty=2)
+
+par(op)
+
+
+
+
+```
+
+
+6) Fitting model and drawing MCMC samples
+
+
+
+```{r}
+
+jags_model <- jags.model(textConnection(model_string),
+                         data=jags_data,
+                         n.chains=3,
+                         n.adapt=1000)
+
+update(jags_model, 2000)
+
+library(coda)
+
+param_names <- c("beta0","betaW","sigma_u","u")
+mcmc_samples <- coda.samples(jags_model,
+                             variable.names=param_names,
+                             n.iter=3000,
+                             thin=2)
+
+
+```
+
+
+
+7) Diagnostics: R-hat, ESS, Trace plots, and  Density plots
+
+```{r}
+
+cat("\n Gelman-Rubin (R-hat) \n")
+print(gelman.diag(mcmc_samples, multivariate=FALSE))
+
+cat("\n Effective sample sizes\n")
+print(effectiveSize(mcmc_samples)[c("beta0","betaW","sigma_u")])
+
+
+op <- par(mfrow=c(2,2), mar=c(3.5,3.5,2.5,1), oma=c(0,0,2,0))
+traceplot(mcmc_samples[, "beta0"], main="Trace: beta0")
+densplot(mcmc_samples[, "beta0"],  main="Density: beta0")
+traceplot(mcmc_samples[, "betaW"], main="Trace: betaW (water effect)")
+densplot(mcmc_samples[, "betaW"],  main="Density: betaW (water effect)")
+mtext("MCMC diagnostics (beta0 and betaW)", outer=TRUE)
+par(op)
+
+
+odds_ratio_samples <- mcmc.list(lapply(mcmc_samples[, "betaW"], function(chain){
+  chain_matrix <- as.matrix(chain)
+  chain_matrix <- exp(chain_matrix)
+  colnames(chain_matrix) <- "odds_ratio"
+  as.mcmc(chain_matrix)
+}))
+
+
+op <- par(mfrow=c(2,2), mar=c(3.5,3.5,2.5,1), oma=c(0,0,2,0))
+traceplot(mcmc_samples[, "sigma_u"], main="Trace: sigma_u (region SD)")
+densplot(mcmc_samples[, "sigma_u"],  main="Density: sigma_u (region SD)")
+traceplot(odds_ratio_samples,        main="Trace: OR = exp(betaW)")
+densplot(odds_ratio_samples,         main="Density: OR = exp(betaW)")
+mtext("MCMC diagnostics (sigma_u and OR)", outer=TRUE)
+par(op)
+
+
+```
+
+
+
+8) Posterior results 
+
+
+```{r}
+
+posterior_matrix <- as.matrix(mcmc_samples)
+
+betaW_posterior   <- posterior_matrix[, "betaW"]
+sigma_u_posterior <- posterior_matrix[, "sigma_u"]
+odds_ratio_posterior <- exp(betaW_posterior)
+
+
+cat("\n Q1: Water association \n")
+cat("P(betaW < 0 | data) =", round(mean(betaW_posterior < 0), 4), "\n")
+cat("OR median =", round(median(odds_ratio_posterior), 4), "\n")
+cat("OR 95% CrI =\n"); print(quantile(odds_ratio_posterior, c(0.025, 0.5, 0.975)))
+
+
+cat("\n Q2: Region variation \n")
+cat("sigma_u median =", round(median(sigma_u_posterior), 4), "\n")
+cat("sigma_u 95% CrI =\n"); print(quantile(sigma_u_posterior, c(0.025, 0.5, 0.975)))
+
+
+```
+
+
+
+
+
+9) Posterior Predictive Check 
+
+
+```{r}
+
+
+
+set.seed(2000)
+
+posterior_draw_ids <- sample(1:nrow(posterior_matrix),
+                             size=min(300, nrow(posterior_matrix)),
+                             replace=FALSE)
+
+
+ppc_overall_prev <- numeric(length(posterior_draw_ids))
+ppc_water_diff   <- numeric(length(posterior_draw_ids))
+
+
+for (j in seq_along(posterior_draw_ids)) {
+  draw_row <- posterior_draw_ids[j]
+
+  beta0_draw <- posterior_matrix[draw_row, "beta0"]
+  betaW_draw <- posterior_matrix[draw_row, "betaW"]
+  region_u_draw <- posterior_matrix[draw_row, paste0("u[", 1:num_regions, "]")]
+
+  linear_predictor <- beta0_draw +
+    betaW_draw * data$improved_water +
+    region_u_draw[data$region_id]
+
+  prob_draw <- invlogit(linear_predictor)
+  y_rep <- rbinom(num_children, 1, prob_draw)
+
+  ppc_overall_prev[j] <- mean(y_rep)
+  ppc_water_diff[j] <-
+    mean(y_rep[data$improved_water==1]) - mean(y_rep[data$improved_water==0])
+}
+
+
+
+
+```
+
+
+
+
+10) Inference plots: posterior and PPC
+
+```{r}
+
+op <- par(mfrow=c(2,2), mar=c(4,4,3,1), oma=c(0,0,2,0))
+
+plot(density(betaW_posterior), main="Posterior density: betaW", xlab="betaW")
+abline(v=0, lty=2)
+
+plot(density(odds_ratio_posterior), main="Posterior density: OR=exp(betaW)", xlab="Odds Ratio")
+abline(v=1, lty=2)
+
+hist(ppc_overall_prev, breaks=30, main="PPC: overall prevalence", xlab="Replicated prevalence")
+abline(v=observed_prev_overall, lty=2)
+
+hist(ppc_water_diff, breaks=30, main="PPC: diff (water=1 - water=0)", xlab="Replicated diff")
+abline(v=observed_water_diff, lty=2)
+
+mtext(" posterior & PPC panel", outer=TRUE)
+par(op)
+
+
+```
+
+
+
+11) Region-level posterior baseline risk (water=0)
+
+```{r}
+
+beta0_posterior <- posterior_matrix[, "beta0"]
+region_u_posterior <- posterior_matrix[, paste0("u[",1:num_regions,"]"), drop=FALSE]
+
+region_mean_risk <- numeric(num_regions)
+region_risk_lo   <- numeric(num_regions)
+region_risk_hi   <- numeric(num_regions)
+
+for (region_index in 1:num_regions) {
+  baseline_risk_draws <- invlogit(beta0_posterior + region_u_posterior[, region_index])
+  region_mean_risk[region_index] <- mean(baseline_risk_draws)
+  region_risk_lo[region_index]   <- as.numeric(quantile(baseline_risk_draws, 0.025))
+  region_risk_hi[region_index]   <- as.numeric(quantile(baseline_risk_draws, 0.975))
+}
+
+region_risk_summary <- data.frame(
+  region_id = 1:num_regions,
+  mean_risk_water0 = region_mean_risk,
+  risk_lo = region_risk_lo,
+  risk_hi = region_risk_hi
+)
+
+
+region_risk_summary <- region_risk_summary[order(region_risk_summary$mean_risk_water0), ]
+
+print(
+  ggplot(region_risk_summary,
+         aes(x=reorder(factor(region_id), mean_risk_water0), y=mean_risk_water0)) +
+    geom_point() +
+    geom_errorbar(aes(ymin=risk_lo, ymax=risk_hi), width=0.2) +
+    coord_flip() +
+    labs(x="Region (ID)", y="Estimated diarrhea risk (water=0)",
+         title="Posterior region-level diarrhea risk (baseline)")
+)
+
+
+
+
+
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
